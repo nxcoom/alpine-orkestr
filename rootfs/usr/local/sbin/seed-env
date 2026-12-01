@@ -1,0 +1,115 @@
+#!/bin/sh
+# ============================================================================
+#  /usr/local/sbin/seed-env — 平台环境变量 → 运行期配置 (幂等)
+#
+#  orkestr 的 Env Vars 每次部署都会注入容器环境, 但用户在容器里用 sshx / tunc
+#  改过的设置应该优先。这里的策略:
+#    环境变量存在且与 /data/etc/env-seed 记录不同 → 视为"平台侧改了", 覆盖配置
+#    环境变量存在且与记录相同               → 视为"用户改过", 保留容器内配置
+#    环境变量为空                           → 不动容器内配置
+#
+#  由 entrypoint (每次开机) 调用; acc bootstrap 也会调用一次。
+# ============================================================================
+set -u
+
+DATA_DIR="${FILE_PATH:-/data}"
+[ -n "$DATA_DIR" ] || DATA_DIR=/data
+mkdir -p "$DATA_DIR/etc" "$DATA_DIR/log" 2>/dev/null || DATA_DIR=/var/lib/alpine-orkestr
+mkdir -p "$DATA_DIR/etc" "$DATA_DIR/log" 2>/dev/null || true
+
+SEED="$DATA_DIR/etc/env-seed"
+ACC_CONF="$DATA_DIR/etc/acc.conf"
+SSHD_CONF="$DATA_DIR/etc/sshd_config"
+SSHD_HOME="/etc/ssh"
+[ -d "$DATA_DIR/etc/ssh" ] || mkdir -p "$DATA_DIR/etc/ssh" 2>/dev/null
+
+log() { printf '[seed-env] %s\n' "$*"; }
+
+# seed_get <KEY> — 上次播种的值
+seed_get() { grep -E "^$1=" "$SEED" 2>/dev/null | tail -1 | cut -d= -f2-; }
+seed_put() {
+    local k="$1" v="$2" tmp="$SEED.tmp.$$"
+    { grep -v -E "^${k}=" "$SEED" 2>/dev/null; [ -n "$v" ] && printf '%s=%s\n' "$k" "$v"; } > "$tmp" \
+        && mv "$tmp" "$SEED"
+    chmod 600 "$SEED" 2>/dev/null || true
+}
+
+# changed <KEY> <VALUE> — 平台侧是否改了该值
+changed() {
+    [ -n "$2" ] || return 1                 # 环境变量为空: 不覆盖
+    [ "$(seed_get "$1")" = "$2" ] && return 1  # 与上次相同: 保留容器内设置
+    return 0
+}
+
+conf_put() { # conf_put <file> <key> <value>
+    # 注意: ash 的 local 一次求值, 不能用同一条里的 $f 去算 $tmp
+    local f="$1" k="$2" v="$3" tmp
+    tmp="$f.tmp.$$"
+    mkdir -p "$(dirname "$f")"
+    { grep -v -E "^${k}=" "$f" 2>/dev/null; printf '%s=%s\n' "$k" "$v"; } > "$tmp" \
+        && mv "$tmp" "$f"
+    chmod 600 "$f" 2>/dev/null || true
+}
+
+# ---- 1. acc.conf (运行期配置: 端口/开关/展示信息) ---------------------------
+[ -f "$ACC_CONF" ] || : > "$ACC_CONF"
+
+for kv in \
+    "SSH_PORT:${SSH_PORT:-}" \
+    "SSH_ENABLED:${SSH_ENABLED:-}" \
+    "RPXY_ENABLED:${RPXY_ENABLED:-}" \
+    "RPXY_PORT:${RPXY_PORT:-${PORT:-}}" \
+    "SHOW_LOG:${SHOW_LOG:-}" \
+    "FILE_PATH:${DATA_DIR}" \
+    "ADMIN_USER:${ADMIN_USER:-}" \
+    "PANEL_PORT:${PANEL_PORT:-}"
+do
+    k=${kv%%:*}; v=${kv#*:}
+    if [ "$k" = "FILE_PATH" ] || changed "$k" "$v"; then
+        conf_put "$ACC_CONF" "$k" "$v"
+        seed_put "$k" "$v"
+    fi
+done
+
+# ---- 2. SSH 公钥 / 密码 ----------------------------------------------------
+AUTH_KEYS="$DATA_DIR/etc/authorized_keys"
+if changed SSH_PUBLIC_KEY "${SSH_PUBLIC_KEY:-}"; then
+    mkdir -p "$DATA_DIR/etc"
+    : > "$AUTH_KEYS"
+    printf '%s\n' "$SSH_PUBLIC_KEY" | tr ',' '\n' \
+        | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' \
+        | while IFS= read -r k; do [ -n "$k" ] && printf '%s\n' "$k" >> "$AUTH_KEYS"; done
+    chmod 600 "$AUTH_KEYS"
+    seed_put SSH_PUBLIC_KEY "$SSH_PUBLIC_KEY"
+    log "SSH 公钥已播种 ($(grep -c . "$AUTH_KEYS" 2>/dev/null || echo 0) 个)"
+fi
+
+if changed SSH_PASSWORD "${SSH_PASSWORD:-}"; then
+    printf '%s' "$SSH_PASSWORD" > "$DATA_DIR/etc/ssh-password"
+    chmod 600 "$DATA_DIR/etc/ssh-password"
+    seed_put SSH_PASSWORD "$SSH_PASSWORD"
+    log "SSH 密码已播种"
+fi
+
+# ---- 3. 隧道 Token ---------------------------------------------------------
+# 支持整串 "cloudflared.exe service install eyJ..." — 截取 eyJ 开头的 token
+TUN_TOKEN="${TUNNEL_TOKEN:-${CF_TOKEN:-}}"
+case "$TUN_TOKEN" in
+    *eyJ*) TUN_TOKEN="${TUN_TOKEN##* }" ;;
+esac
+if changed TUNNEL_TOKEN "$TUN_TOKEN"; then
+    mkdir -p /etc/tunc
+    printf '%s' "$TUN_TOKEN" > /etc/tunc/token
+    chmod 600 /etc/tunc/token
+    [ -n "$DATA_DIR" ] && { printf '%s' "$TUN_TOKEN" > "$DATA_DIR/etc/tunnel-token"; chmod 600 "$DATA_DIR/etc/tunnel-token"; }
+    seed_put TUNNEL_TOKEN "$TUN_TOKEN"
+    log "隧道 Token 已播种"
+fi
+
+# ---- 4. 面板管理员 ---------------------------------------------------------
+if changed ADMIN_PASSWORD "${ADMIN_PASSWORD:-}"; then
+    seed_put ADMIN_PASSWORD "$ADMIN_PASSWORD"
+fi
+
+chmod 700 "$DATA_DIR/etc" 2>/dev/null || true
+exit 0

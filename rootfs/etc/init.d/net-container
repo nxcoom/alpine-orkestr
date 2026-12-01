@@ -1,0 +1,14 @@
+#!/sbin/openrc-run
+# ============================================================================
+#  /etc/init.d/net-container — 网络依赖占位
+#
+#  Alpine 的 sshd / tunc 服务声明 `need net`, 而 `net` 由 networking/staticroute
+#  提供。容器里网络是平台给的, 不需要也不该由 OpenRC 配置, 所以提供一个空实现
+#  占住 `net` 这个虚拟服务名。真正的依赖声明改成 `need net-container`。
+# ============================================================================
+description="network (provided by container platform)"
+provide net
+
+start() { return 0; }
+stop()  { return 0; }
+status() { return 0; }

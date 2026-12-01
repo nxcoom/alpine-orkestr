@@ -1,0 +1,11 @@
+# ============================================================================
+#  /etc/inittab — busybox init 作 PID1, 把 OpenRC 拉起 (Alpine 标准做法)
+#  busybox init 负责回收僵尸进程; OpenRC 负责服务监督 (supervise-daemon)
+#  注意: 不要在这里放 getty —— 容器里没有 tty, 只会刷错误
+# ============================================================================
+::sysinit:/bin/mkdir -p /run/openrc /run/sshd /var/log
+::sysinit:/bin/touch /run/openrc/softlevel
+::wait:/sbin/openrc default
+
+# docker stop → SIGTERM: 让 OpenRC 停服务后再退出
+::shutdown:/sbin/openrc shutdown

@@ -1,0 +1,36 @@
+#!/sbin/openrc-run
+# ============================================================================
+#  /etc/init.d/rpxy-l4 — L4 协议分流 (平台唯一端口 → SSH / HTTP / 面板)
+#
+#  配置: /etc/rpxy/rpxy.toml (由 rpxy-gen 生成, 运行期热加载)
+#  日志: /var/log/rpxy-l4.log + /var/log/rpxy-access.log
+# ============================================================================
+description="rpxy-l4 protocol multiplexer (SSH + HTTP on one port)"
+
+supervisor=supervise-daemon
+command="/usr/local/bin/rpxy-l4"
+command_args="--config /etc/rpxy/rpxy.toml --log-dir /var/log"
+
+respawn_delay=3
+respawn_max=0
+respawn_period=10
+stop_timeout=10
+
+output_log="/var/log/rpxy-l4.out.log"
+error_log="/var/log/rpxy-l4.out.log"
+
+depend() {
+    need net-container
+    after panel
+}
+
+start_pre() {
+    mkdir -p /etc/rpxy /var/log
+    [ -r /etc/rpxy/rpxy.toml ] || { eerror "缺少 /etc/rpxy/rpxy.toml (先跑 rpxy-gen)"; return 1; }
+    # 端口冲突时提前报错, 免得 supervise-daemon 反复重启
+    local port
+    port=$(sed -n 's/^listen_port *= *//p' /etc/rpxy/rpxy.toml | head -1)
+    if [ -n "$port" ] && netstat -ltn 2>/dev/null | grep -q ":$port "; then
+        ewarn "端口 $port 已被占用, rpxy-l4 可能启动失败"
+    fi
+}

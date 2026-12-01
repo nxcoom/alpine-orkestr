@@ -1,0 +1,75 @@
+#!/bin/sh
+# ============================================================================
+#  /usr/local/sbin/sshd-gen — 生成 /etc/ssh/sshd_config
+#
+#  由 entrypoint (开机) 与 acc (改端口/开关后) 调用。
+#  读取 $FILE_PATH/etc/acc.conf 的 SSH_PORT / RPXY_ENABLED, 输出:
+#    - 分流开启 → ListenAddress 127.0.0.1 (只由 rpxy 转发进来)
+#    - 分流关闭 → ListenAddress 0.0.0.0 (直接对平台/隧道)
+#  主机密钥来自 /data/ssh (容器重建指纹不变)。
+# ============================================================================
+set -u
+
+DATA_DIR="${FILE_PATH:-/data}"
+[ -d "$DATA_DIR" ] && [ -w "$DATA_DIR" ] || DATA_DIR=/var/lib/alpine-orkestr
+ACC_CONF="$DATA_DIR/etc/acc.conf"
+KEYDIR="$DATA_DIR/ssh"
+
+conf_get() {
+    local v
+    v=$(grep -E "^$1=" "$ACC_CONF" 2>/dev/null | tail -1 | cut -d= -f2-)
+    [ -n "$v" ] && printf '%s' "$v" || printf '%s' "$2"
+}
+
+SSH_PORT=$(conf_get SSH_PORT 2222)
+RPXY_ENABLED=$(conf_get RPXY_ENABLED 1)
+case "$SSH_PORT" in ''|*[!0-9]*) SSH_PORT=2222 ;; esac
+
+[ "$RPXY_ENABLED" = "1" ] && SSH_LISTEN=127.0.0.1 || SSH_LISTEN=0.0.0.0
+
+# 密码登录: /data/etc/ssh-password 存在且有内容才开
+PASSWORD_AUTH=no
+if [ -s "$DATA_DIR/etc/ssh-password" ]; then
+    PW=$(cat "$DATA_DIR/etc/ssh-password")
+    [ -n "$PW" ] && printf 'root:%s\n' "$PW" | chpasswd 2>/dev/null && PASSWORD_AUTH=yes
+fi
+
+# 公钥: /data 是权威来源
+if [ -s "$DATA_DIR/etc/authorized_keys" ]; then
+    mkdir -p /root/.ssh && chmod 700 /root/.ssh
+    cp -f "$DATA_DIR/etc/authorized_keys" /root/.ssh/authorized_keys
+    chmod 600 /root/.ssh/authorized_keys
+fi
+
+# /etc/ssh 下建主机密钥符号链接, 让 sshd 默认路径也能用
+mkdir -p /etc/ssh
+for k in "$KEYDIR"/ssh_host_*_key; do
+    [ -f "$k" ] || continue
+    ln -sf "$k" "/etc/ssh/$(basename "$k")" 2>/dev/null || true
+done
+
+{
+    echo "# 由 sshd-gen 生成 — 自定义请写 /etc/ssh/sshd_config.d/*.conf"
+    echo "Port $SSH_PORT"
+    echo "ListenAddress $SSH_LISTEN"
+    for k in "$KEYDIR"/ssh_host_*_key; do
+        [ -f "$k" ] && echo "HostKey $k"
+    done
+    echo "PermitRootLogin yes"
+    echo "PubkeyAuthentication yes"
+    echo "PasswordAuthentication $PASSWORD_AUTH"
+    echo "KbdInteractiveAuthentication no"
+    echo "UseDNS no"
+    echo "AllowTcpForwarding yes"
+    echo "PermitTunnel yes"
+    echo "GatewayPorts no"
+    echo "X11Forwarding no"
+    echo "ClientAliveInterval 30"
+    echo "ClientAliveCountMax 6"
+    echo "PidFile /run/sshd.pid"
+    echo "Subsystem sftp internal-sftp"
+    [ -d /etc/ssh/sshd_config.d ] && echo "Include /etc/ssh/sshd_config.d/*.conf"
+} > /etc/ssh/sshd_config
+
+chmod 644 /etc/ssh/sshd_config 2>/dev/null
+exit 0

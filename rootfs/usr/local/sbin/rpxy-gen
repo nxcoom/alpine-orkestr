@@ -1,0 +1,91 @@
+#!/bin/sh
+# ============================================================================
+#  /usr/local/sbin/rpxy-gen — 生成 rpxy-l4 分流配置
+#
+#  平台只开放一个端口 (orkestr: 容器 $RPXY_PORT, 默认 3000, HTTP 入口)。
+#  rpxy-l4 在该端口上做 L4 协议嗅探, 把不同协议分给不同后端:
+#
+#    平台端口 :3000 ─┬─ HTTP 请求行 ──→ 127.0.0.1:3001 (panel: 状态页/WS 桥)
+#                    ├─ SSH 握手 ─────→ 127.0.0.1:2222 (sshd)
+#                    └─ 其它 ─────────→ 127.0.0.1:3001 (兜底, 交给面板回 404)
+#
+#  SSH 走这个端口的现实路径是 tunc/cloudflared 的 ingress (tcp://localhost:3000)
+#  或任何能透传裸 TCP 的入口 —— 平台自身的 HTTPS 边缘只送 HTTP。
+#
+#  用法: rpxy-gen [--check]
+# ============================================================================
+set -u
+
+ACC_CONF="${ACC_CONF:-${FILE_PATH:-/data}/etc/acc.conf}"
+[ -f "$ACC_CONF" ] || ACC_CONF=/etc/alpine-orkestr/acc.conf
+OUT="${RPXY_CONF:-/etc/rpxy/rpxy.toml}"
+
+conf_get() { # conf_get <key> <default>
+    local v
+    v=$(grep -E "^$1=" "$ACC_CONF" 2>/dev/null | tail -1 | cut -d= -f2-)
+    [ -n "$v" ] && printf '%s' "$v" || printf '%s' "$2"
+}
+
+LISTEN_PORT=$(conf_get RPXY_PORT 3000)
+PANEL_PORT=$(conf_get PANEL_PORT 3001)
+SSH_PORT=$(conf_get SSH_PORT 2222)
+RPXY_ENABLED=$(conf_get RPXY_ENABLED 1)
+
+# sshd_config 才是 sshd 实际监听端口的来源 —— 用户可能用 sshx 直接改它,
+# 那时 acc.conf 不会同步。以 sshd_config 为准, 保证 rpxy 转发不脱靶。
+SSHD_CONF="${SSHD_CONF:-/etc/ssh/sshd_config}"
+if [ -r "$SSHD_CONF" ]; then
+    REAL_PORT=$(sed -n 's/^[[:space:]]*Port[[:space:]]\+\([0-9]\{1,5\}\).*/\1/p' "$SSHD_CONF" | head -1)
+    case "$REAL_PORT" in
+        ''|*[!0-9]*) ;;
+        *) [ "$REAL_PORT" != "$SSH_PORT" ] && SSH_PORT="$REAL_PORT" ;;
+    esac
+fi
+
+case "$LISTEN_PORT" in ''|*[!0-9]*) LISTEN_PORT=3000 ;; esac
+case "$PANEL_PORT"  in ''|*[!0-9]*) PANEL_PORT=3001 ;; esac
+case "$SSH_PORT"    in ''|*[!0-9]*) SSH_PORT=2222 ;; esac
+
+mkdir -p "$(dirname "$OUT")"
+
+if [ "$RPXY_ENABLED" != "1" ]; then
+    # 分流关闭: 面板直接监听平台端口, sshd 监听全部地址 (回退到单服务模式)
+    printf '# rpxy 分流已关闭 (RPXY_ENABLED=0) — 本文件不生效\n' > "$OUT"
+    [ "${1:-}" = "--check" ] && exit 1
+    exit 0
+fi
+
+cat > "$OUT" <<EOF
+# ============================================================================
+#  rpxy-l4 分流配置 — 由 rpxy-gen 自动生成, 请勿手改
+#  改端口/开关: acc port / acc rpxy, 或改 $ACC_CONF 后 acc rpxy conf
+# ============================================================================
+listen_port = $LISTEN_PORT
+listen_ipv6 = false
+tcp_backlog = 1024
+tcp_max_connections = 1024
+udp_max_connections = 2048
+
+# 平台/隧道链路 RTT 可能 >100ms, 放宽首包协议探测超时
+tcp_protocol_detection_timeout_msec = 1500
+udp_idle_lifetime = 30
+
+# 未识别协议兜底给面板 (回 404), 而不是直接丢弃 —— 平台健康检查更友好
+tcp_target = ["127.0.0.1:$PANEL_PORT"]
+
+# ---- HTTP (平台 HTTPS 边缘 → 容器就是 HTTP/1.1) ----
+[protocols."http"]
+protocol = "http"
+target = ["127.0.0.1:$PANEL_PORT"]
+load_balance = "none"
+
+# ---- SSH (隧道/裸 TCP 入口) ----
+[protocols."ssh"]
+protocol = "ssh"
+target = ["127.0.0.1:$SSH_PORT"]
+load_balance = "none"
+EOF
+
+chmod 644 "$OUT"
+[ "${1:-}" = "--check" ] && { /usr/local/bin/rpxy-l4 --help >/dev/null 2>&1; }
+exit 0

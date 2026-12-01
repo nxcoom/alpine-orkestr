@@ -1,0 +1,409 @@
+#!/bin/bash
+# ============================================================================
+#  acc — alpine-orkestr 容器管理台 (OpenRC / supervise-daemon)
+#
+#  init = busybox init → OpenRC; acc 通过 rc-service / rc-status 操作服务
+#
+#  服务:
+#    sshd      OpenSSH (分流时只监听 127.0.0.1:$SSH_PORT)
+#    panel     状态页 + SSH over WebSocket 桥 (127.0.0.1:$PANEL_PORT)
+#    rpxy-l4   L4 分流, 平台唯一端口 ($RPXY_PORT)
+#    tunc      Cloudflare Tunnel (token 在 /etc/tunc/token)
+#
+#  配置: $FILE_PATH/etc/acc.conf (默认 /data/etc/acc.conf)
+#  日志: /var/log/{sshd,panel,rpxy-l4,tunc}.log
+#
+#  用法: acc [命令]
+#    acc                     交互菜单
+#    acc status | health     服务总览 / 健康检查 (exit 0=正常)
+#    acc start|stop|restart <服务|all>
+#    acc log <服务> [行数] · acc follow <服务> · acc clear-log <服务>
+#    acc port <端口>         改 sshd 端口
+#    acc rpxy on|off|conf|show
+#    acc key-add|key-list|key-del|key-reset
+#    acc token [TOKEN]       隧道 Token
+#    acc ssh | acc tunnel    进 sshx / tunc 交互菜单
+#    acc info                连接信息
+#    acc update [force]      刷新 sshx / tunc / rpxy
+# ============================================================================
+ACC_VER="1.0.0"
+
+DATA_DIR="${FILE_PATH:-/data}"
+[ -d "$DATA_DIR" ] && [ -w "$DATA_DIR" ] || DATA_DIR=/var/lib/alpine-orkestr
+mkdir -p "$DATA_DIR/etc" "$DATA_DIR/log" 2>/dev/null
+ACC_CONF="$DATA_DIR/etc/acc.conf"
+AUTH_KEYS="$DATA_DIR/etc/authorized_keys"
+RPXY_CONF="/etc/rpxy/rpxy.toml"
+SSHD_CONFIG="/etc/ssh/sshd_config"
+
+SSHX="${SSHX:-/usr/local/bin/sshx}"
+TUNC="${TUNC:-/usr/local/bin/tunc}"
+RPXY_BIN="${RPXY_BIN:-/usr/local/bin/rpxy-l4}"
+
+SERVICES="sshd panel rpxy-l4 tunc"
+
+R=$'\033[31m'; G=$'\033[32m'; Y=$'\033[33m'; B=$'\033[34m'; D=$'\033[2m'; N=$'\033[0m'
+export LC_ALL=C.UTF-8
+
+trap 'printf "\n"; return 2>/dev/null || exit 130' INT
+
+ok()   { printf '%s%s%s\n' "$G" "$*" "$N"; }
+warn() { printf '%s%s%s\n' "$Y" "$*" "$N"; }
+err()  { printf '%s%s%s\n' "$R" "$*" "$N" >&2; }
+hr()   { printf '%s\n' "────────────────────────────────────────────────────────"; }
+
+# ---------------------------------------------------------------- 配置 ----
+conf_get() {
+    local v
+    v=$(grep -E "^$1=" "$ACC_CONF" 2>/dev/null | tail -1 | cut -d= -f2-)
+    [ -n "$v" ] && printf '%s' "$v" || printf '%s' "${2:-}"
+}
+conf_put() {
+    local k="$1" v="$2" tmp="$ACC_CONF.tmp.$$"
+    mkdir -p "$(dirname "$ACC_CONF")"
+    { grep -v -E "^${k}=" "$ACC_CONF" 2>/dev/null; printf '%s=%s\n' "$k" "$v"; } > "$tmp" \
+        && mv "$tmp" "$ACC_CONF"
+    chmod 600 "$ACC_CONF" 2>/dev/null
+}
+
+sshd_port()    { conf_get SSH_PORT 2222; }
+rpxy_port()    { conf_get RPXY_PORT 3000; }
+panel_port()   { conf_get PANEL_PORT 3001; }
+rpxy_enabled() { [ "$(conf_get RPXY_ENABLED 1)" = 1 ]; }
+
+# ---------------------------------------------------------------- 服务 ----
+svc_running() { rc-service "$1" status >/dev/null 2>&1; }
+
+svc_list() { # 输出 "名字 状态"
+    local s
+    for s in $SERVICES; do
+        if svc_running "$s"; then printf '%s RUNNING\n' "$s"
+        elif rc-status default 2>/dev/null | grep -q "^ *$s "; then printf '%s STOPPED\n' "$s"
+        else printf '%s ABSENT\n' "$s"; fi
+    done
+}
+
+apply_conf() { # 改完配置后重生成 sshd/rpxy 配置并重启相关服务
+    export FILE_PATH="$DATA_DIR"
+    /usr/local/sbin/sshd-gen >/dev/null 2>&1
+    /usr/local/sbin/rpxy-gen >/dev/null 2>&1
+    export SSH_PORT="$(sshd_port)" PANEL_PORT="$(panel_port)"
+    {
+        echo "export PANEL_PORT='$(panel_port)'"
+        echo "export SSH_PORT='$(sshd_port)'"
+        echo 'export PYTHONUNBUFFERED=1'
+    } > /etc/conf.d/panel
+    rc-service panel restart >/dev/null 2>&1
+    rc-service sshd restart >/dev/null 2>&1
+    if rpxy_enabled; then
+        rc-service rpxy-l4 restart >/dev/null 2>&1
+    else
+        rc-service rpxy-l4 stop >/dev/null 2>&1
+    fi
+}
+
+cmd_status() {
+    hr
+    printf ' alpine-orkestr %s  ·  %s\n' "$ACC_VER" "$(hostname)"
+    hr
+    local name state
+    while read -r name state; do
+        case "$state" in
+            RUNNING) printf '  %-10s %s● 运行中%s\n' "$name" "$G" "$N" ;;
+            STOPPED) printf '  %-10s %s○ 已停止%s\n' "$name" "$Y" "$N" ;;
+            *)       printf '  %-10s %s- 未注册%s\n' "$name" "$D" "$N" ;;
+        esac
+    done < <(svc_list)
+    hr
+    printf '  SSH     : 127.0.0.1:%s%s\n' "$(sshd_port)" \
+        "$([ "$(conf_get RPXY_ENABLED 1)" = 1 ] && printf ' (经 rpxy 分流)' || printf ' (直连)')"
+    printf '  面板    : 127.0.0.1:%s (HTTP 经 rpxy)\n' "$(panel_port)"
+    printf '  平台端口: :%s (rpxy-l4 %s)\n' "$(rpxy_port)" "$([ "$(conf_get RPXY_ENABLED 1)" = 1 ] && echo 开启 || echo 关闭)"
+    printf '  隧道    : %s\n' "$([ -s /etc/tunc/token ] && echo 'Token 已配置' || echo '未配置')"
+    printf '  数据目录: %s\n' "$DATA_DIR"
+    hr
+}
+
+cmd_health() {
+    # 平台健康检查: 只要面板 HTTP 能应答就算健康 (rpxy 挂了也会由 tcp_target 兜底)
+    local pp; pp=$(panel_port)
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsS -m 4 "http://127.0.0.1:$pp/health" >/dev/null 2>&1 && exit 0
+    fi
+    # curl 不可用时退回 socket 探测
+    if command -v nc >/dev/null 2>&1; then
+        printf 'GET /health HTTP/1.0\r\n\r\n' | nc -w 3 127.0.0.1 "$pp" 2>/dev/null | grep -q '^ok' && exit 0
+    fi
+    exit 1
+}
+
+cmd_svc() { # cmd_svc <start|stop|restart> <服务|all>
+    local act="$1" target="${2:-all}" s
+    if [ "$target" = all ]; then
+        case "$act" in
+            start)   rc default >/dev/null 2>&1 && ok "已启动全部服务" ;;
+            stop)    rc shutdown >/dev/null 2>&1; warn "已停止全部服务" ;;
+            restart) rc restart >/dev/null 2>&1 && ok "已重启全部服务" ;;
+        esac
+        return
+    fi
+    case " $SERVICES " in
+        *" $target "*) ;;
+        *) err "未知服务: $target (可选: $SERVICES)"; return 1 ;;
+    esac
+    rc-service "$target" "$act" && ok "$target: $act 完成"
+}
+
+cmd_log() {
+    local s="${1:-}" n="${2:-40}"
+    [ -n "$s" ] || { err "用法: acc log <服务> [行数]"; return 1; }
+    local f="/var/log/$s.log"
+    [ "$s" = "rpxy-l4" ] && f="/var/log/rpxy-l4.out.log"
+    [ -f "$f" ] || { err "日志不存在: $f"; return 1; }
+    tail -n "$n" "$f"
+}
+
+cmd_follow() {
+    local s="${1:-}"
+    [ -n "$s" ] || { err "用法: acc follow <服务>"; return 1; }
+    local f="/var/log/$s.log"
+    [ "$s" = "rpxy-l4" ] && f="/var/log/rpxy-l4.out.log"
+    [ -f "$f" ] || { err "日志不存在: $f"; return 1; }
+    printf '%sCtrl+C 退出%s\n' "$D" "$N"
+    tail -n 30 -f "$f"
+}
+
+cmd_clear_log() {
+    local s="${1:-}"
+    [ -n "$s" ] || { err "用法: acc clear-log <服务>"; return 1; }
+    local f="/var/log/$s.log"
+    [ "$s" = "rpxy-l4" ] && f="/var/log/rpxy-l4.out.log"
+    : > "$f" 2>/dev/null && ok "已清空 $f" || err "无法写入 $f"
+}
+
+# ------------------------------------------------------------ SSH 配置 ----
+cmd_port() {
+    local p="${1:-}"
+    case "$p" in ''|*[!0-9]*) err "用法: acc port <1-65535>"; return 1 ;; esac
+    [ "$p" -ge 1 ] && [ "$p" -le 65535 ] || { err "端口超出范围"; return 1; }
+    conf_put SSH_PORT "$p"
+    apply_conf
+    ok "sshd 端口已改为 $p"
+}
+
+key_lines() { [ -f "$AUTH_KEYS" ] && grep -c . "$AUTH_KEYS" 2>/dev/null || echo 0; }
+
+cmd_key_add() {
+    local key="${1:-}"
+    if [ -z "$key" ]; then
+        printf '粘贴公钥 (ssh-ed25519 AAAA...): '
+        read -r key
+    fi
+    case "$key" in ssh-*|ecdsa-*|sk-*) ;; *) err "公钥格式不对"; return 1 ;; esac
+    mkdir -p "$(dirname "$AUTH_KEYS")"
+    grep -qxF "$key" "$AUTH_KEYS" 2>/dev/null || printf '%s\n' "$key" >> "$AUTH_KEYS"
+    chmod 600 "$AUTH_KEYS"
+    cp -f "$AUTH_KEYS" /root/.ssh/authorized_keys 2>/dev/null
+    chmod 600 /root/.ssh/authorized_keys 2>/dev/null
+    ok "公钥已添加 (共 $(key_lines) 个)"
+}
+
+cmd_key_list() {
+    if [ -s "$AUTH_KEYS" ]; then
+        awk '{print NR". "$1" "$2" "(共 "length($2)" 字符)"}' "$AUTH_KEYS"
+    else
+        warn "没有公钥"
+    fi
+}
+
+cmd_key_del() {
+    local n="${1:-}"
+    case "$n" in ''|*[!0-9]*) err "用法: acc key-del <序号>"; return 1 ;; esac
+    local total; total=$(key_lines)
+    [ "$n" -ge 1 ] && [ "$n" -le "$total" ] || { err "序号超出范围 (1-$total)"; return 1; }
+    sed -i "${n}d" "$AUTH_KEYS"
+    cp -f "$AUTH_KEYS" /root/.ssh/authorized_keys 2>/dev/null
+    ok "已删除第 $n 个公钥 (剩 $(key_lines) 个)"
+}
+
+cmd_key_reset() {
+    : > "$AUTH_KEYS"; chmod 600 "$AUTH_KEYS"
+    : > /root/.ssh/authorized_keys 2>/dev/null
+    ok "公钥已清空"
+}
+
+# ---------------------------------------------------------------- 隧道 ----
+cmd_token() {
+    local t="${1:-}"
+    if [ -z "$t" ]; then
+        if [ -s /etc/tunc/token ]; then
+            printf '当前 Token: %s…\n' "$(cut -c1-16 /etc/tunc/token)"
+        else
+            warn "未配置 Token"
+        fi
+        printf '输入新 Token (留空取消): '
+        read -r t
+        [ -n "$t" ] || return 0
+    fi
+    case "$t" in *eyJ*) t="${t##* }" ;; esac
+    mkdir -p /etc/tunc
+    printf '%s' "$t" > /etc/tunc/token
+    chmod 600 /etc/tunc/token
+    conf_put TUNNEL_TOKEN "$t" 2>/dev/null || true
+    rc-service tunc restart >/dev/null 2>&1 || rc-service tunc start >/dev/null 2>&1
+    ok "Token 已更新, tunc 已重启"
+}
+
+# ---------------------------------------------------------------- 分流 ----
+cmd_rpxy() {
+    local sub="${1:-show}"
+    case "$sub" in
+        on)
+            conf_put RPXY_ENABLED 1
+            apply_conf
+            ok "分流已启用: 平台端口 :$(rpxy_port) → HTTP/SSH 按协议分发" ;;
+        off)
+            conf_put RPXY_ENABLED 0
+            apply_conf
+            warn "分流已关闭: 面板直接监听 :$(rpxy_port), sshd 监听全部地址" ;;
+        conf)
+            /usr/local/sbin/rpxy-gen && ok "已重新生成 $RPXY_CONF" && cmd_rpxy show ;;
+        show|*)
+            hr
+            printf ' rpxy-l4 分流\n'
+            hr
+            printf '  状态  : %s\n' "$(svc_running rpxy-l4 && echo 运行中 || echo 已停止)"
+            printf '  开关  : %s\n' "$(rpxy_enabled && echo 启用 || echo 关闭)"
+            printf '  版本  : %s\n' "$(cat /etc/rpxy.version 2>/dev/null || echo 未知)"
+            printf '  配置  : %s\n' "$RPXY_CONF"
+            [ -f "$RPXY_CONF" ] && sed -n 's/^listen_port *= */  监听  : :/p' "$RPXY_CONF"
+            hr
+            [ -f "$RPXY_CONF" ] && grep -E '^\[protocols|^target' "$RPXY_CONF" | sed 's/^/  /'
+            hr ;;
+    esac
+}
+
+# ---------------------------------------------------------------- 信息 ----
+cmd_info() {
+    hr
+    printf ' alpine-orkestr 容器信息\n'
+    hr
+    printf '  主机名  : %s\n' "$(hostname)"
+    printf '  系统    : %s\n' "$(cat /etc/alpine-release 2>/dev/null || uname -sr)"
+    printf '  内核    : %s\n' "$(uname -r)"
+    printf '  运行时长: %s\n' "$(awk '{printf "%dh%dm", $1/3600, ($1%3600)/60}' /proc/uptime)"
+    printf '  CPU/内存: %s 核 / %s\n' "$(nproc)" "$(awk '/MemTotal/{printf "%.0fMB", $2/1024}' /proc/meminfo)"
+    printf '  数据目录: %s (%s)\n' "$DATA_DIR" "$(du -sh "$DATA_DIR" 2>/dev/null | cut -f1)"
+    printf '  SSH 端口: %s\n' "$(sshd_port)"
+    printf '  公钥数量: %s\n' "$(key_lines)"
+    printf '  隧道    : %s\n' "$([ -s /etc/tunc/token ] && echo '已配置' || echo '未配置')"
+    hr
+    printf '  公网入口: 平台 HTTPS (HTTP 到面板; SSH 需隧道或裸 TCP 入口)\n'
+    hr
+}
+
+cmd_update() {
+    local force="${1:-}"
+    ok "刷新 sshx ..."
+    if curl -fsSL -o /tmp/sshx.new https://sb.vir.kdns.fr/sh/ssh.sh 2>/dev/null \
+        && bash -n /tmp/sshx.new 2>/dev/null; then
+        install -m 755 /tmp/sshx.new "$SSHX" && ok "  sshx 已更新"
+    else
+        warn "  sshx 下载/校验失败, 保留旧版"
+    fi
+    rm -f /tmp/sshx.new
+    ok "刷新 tunc ..."
+    if curl -fsSL -o /tmp/tunc.sh https://tun.uvn.kdns.fr/tunc.sh 2>/dev/null \
+        && sh -n /tmp/tunc.sh 2>/dev/null; then
+        TUNC_INSTALL_ROOT=/tmp/troot TUNC_INIT=openrc \
+            sh /tmp/tunc.sh --token "$(cat /etc/tunc/token 2>/dev/null)" --no-start >/dev/null 2>&1 \
+            && cp /tmp/troot/usr/local/lib/tunc/tunc /usr/local/lib/tunc/tunc \
+            && cp /tmp/troot/usr/local/bin/tunc /usr/local/bin/tunc \
+            && cp /tmp/troot/etc/init.d/tunc /etc/alpine-orkestr/tunc.openrc \
+            && cp -f /etc/alpine-orkestr/tunc.openrc /etc/init.d/tunc \
+            && sed -i 's/^\tneed net$/\tneed net-container/' /etc/init.d/tunc \
+            && chmod 755 /etc/init.d/tunc /usr/local/bin/tunc /usr/local/lib/tunc/tunc \
+            && ok "  tunc 已更新 ($(/usr/local/lib/tunc/tunc --version | head -1))" \
+            || warn "  tunc 更新失败"
+        rm -rf /tmp/troot /tmp/tunc.sh
+    else
+        warn "  tunc 下载/校验失败, 保留旧版"
+    fi
+    if [ "$force" = force ]; then
+        ok "重新生成 rpxy 配置 ..."
+        /usr/local/sbin/rpxy-gen && ok "  rpxy.toml 已重建"
+    fi
+    ok "完成 (服务未重启; 需要时: acc restart all)"
+}
+
+# ---------------------------------------------------------------- 菜单 ----
+pause_menu() { printf '\n  %s回车返回菜单%s ' "$D" "$N"; read -r _; }
+
+menu() {
+    while :; do
+        clear 2>/dev/null || printf '\033[H\033[2J'
+        cmd_status
+        cat <<EOF
+   ${B}1${N}) 启动全部        ${B}2${N}) 停止全部        ${B}3${N}) 重启全部
+   ${B}4${N}) 单个服务操作    ${B}5${N}) 查看日志        ${B}6${N}) 实时日志
+   ${B}7${N}) SSH 配置        ${B}8${N}) 公钥管理        ${B}9${N}) 隧道 Token
+  ${B}10${N}) 分流 (rpxy-l4)  ${B}11${N}) 容器信息       ${B}12${N}) 更新脚本
+   ${B}0${N}) 退出
+EOF
+        printf '\n  选择: '
+        read -r c || exit 0
+        case "$c" in
+            1) cmd_svc start all; pause_menu ;;
+            2) cmd_svc stop all; pause_menu ;;
+            3) cmd_svc restart all; pause_menu ;;
+            4) printf '  服务名 (%s): ' "$SERVICES"; read -r s
+               printf '  动作 (start/stop/restart/status): '; read -r a
+               [ -n "$s" ] && [ -n "$a" ] && cmd_svc "$a" "$s"; pause_menu ;;
+            5) printf '  服务名 (%s): ' "$SERVICES"; read -r s
+               printf '  行数 [40]: '; read -r n; cmd_log "${s:-sshd}" "${n:-40}"; pause_menu ;;
+            6) printf '  服务名 (%s): ' "$SERVICES"; read -r s; cmd_follow "${s:-sshd}" ;;
+            7) printf '  新 SSH 端口 [%s]: ' "$(sshd_port)"; read -r p
+               [ -n "$p" ] && cmd_port "$p"; pause_menu ;;
+            8) printf '  a=添加 d=删除 l=列表 r=清空: '; read -r k
+               case "$k" in
+                   a) cmd_key_add ;;
+                   d) cmd_key_list; printf '  删除序号: '; read -r n; cmd_key_del "$n" ;;
+                   r) cmd_key_reset ;;
+                   *) cmd_key_list ;;
+               esac; pause_menu ;;
+            9) cmd_token; pause_menu ;;
+            10) printf '  on / off / conf / show: '; read -r s; cmd_rpxy "${s:-show}"; pause_menu ;;
+            11) cmd_info; pause_menu ;;
+            12) cmd_update; pause_menu ;;
+            0|q) exit 0 ;;
+            *) ;;
+        esac
+    done
+}
+
+# ---------------------------------------------------------------- 分发 ----
+cmd="${1:-}"
+case "$cmd" in
+    '')        menu ;;
+    status)    cmd_status ;;
+    health)    cmd_health ;;
+    start|stop|restart) cmd_svc "$cmd" "${2:-all}" ;;
+    log)       shift; cmd_log "$@" ;;
+    follow)    shift; cmd_follow "$@" ;;
+    clear-log) shift; cmd_clear_log "$@" ;;
+    port)      shift; cmd_port "$@" ;;
+    key-add)   shift; cmd_key_add "$@" ;;
+    key-list)  cmd_key_list ;;
+    key-del)   shift; cmd_key_del "$@" ;;
+    key-reset) cmd_key_reset ;;
+    token)     shift; cmd_token "$@" ;;
+    rpxy)      shift; cmd_rpxy "$@" ;;
+    info)      cmd_info ;;
+    update)    shift; cmd_update "$@" ;;
+    ssh)       [ -x "$SSHX" ] && exec "$SSHX" || err "sshx 不存在" ;;
+    tunnel)    [ -x "$TUNC" ] && exec "$TUNC" || err "tunc 不存在" ;;
+    bootstrap) /usr/local/sbin/seed-env && /usr/local/sbin/rpxy-gen && ok "配置已重新播种" ;;
+    help|--help|-h)
+        sed -n '3,30p' "$0" | sed 's/^# \{0,1\}//' ;;
+    *) err "未知命令: $cmd (acc help 查看用法)"; exit 1 ;;
+esac

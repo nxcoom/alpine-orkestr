@@ -1,0 +1,43 @@
+#!/sbin/openrc-run
+# ============================================================================
+#  /etc/init.d/sshd — 容器里的 sshd 服务 (OpenRC supervise-daemon)
+#
+#  覆盖 Alpine 自带同名服务: 后者依赖 sshd 自己 daemonize, 这里要 -D 交给
+#  supervise-daemon 监督; 服务名保持 sshd 以便 sshx 脚本判定为 OpenRC 系统。
+#
+#  与 Alpine 自带 /etc/init.d/sshd 的区别:
+#   - 不生成主机密钥 (entrypoint 已生成并放 /data, 这里只校验)
+#   - LD_PRELOAD 注入 capability 兼容层 (经 /etc/conf.d/sshd)
+#   - 前台 -D 运行, 由 supervise-daemon 监督重启
+#   - 日志写 /var/log/sshd.log (同时供面板显示)
+# ============================================================================
+description="OpenSSH server (alpine-orkestr)"
+
+supervisor=supervise-daemon
+command="/usr/sbin/sshd"
+command_args="-D -e"
+pidfile="/run/sshd.pid"
+
+respawn_delay=3
+respawn_max=0
+respawn_period=10
+stop_timeout=10
+
+output_log="/var/log/sshd.log"
+error_log="/var/log/sshd.log"
+
+depend() {
+    need net-container
+    use logger dns
+}
+
+start_pre() {
+    mkdir -p /run/sshd /var/empty
+    chmod 755 /run/sshd
+    # 主机密钥必须存在, 否则 sshd 直接退出 (entrypoint 负责生成)
+    if ! ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1; then
+        eerror "缺少 SSH 主机密钥, 先生成: ssh-keygen -A"
+        return 1
+    fi
+    sshd -t || { eerror "sshd 配置校验失败"; return 1; }
+}

@@ -1,0 +1,41 @@
+#!/sbin/openrc-run
+# ============================================================================
+#  /etc/init.d/panel — 状态面板 + SSH over WebSocket 桥
+#
+#  监听 127.0.0.1:$PANEL_PORT (默认 3001), 由 rpxy-l4 把平台端口的 HTTP
+#  流量转进来。SSH_PORT 决定 /ssh 桥接目标。
+# ============================================================================
+description="alpine-orkestr panel (status page + SSH over WebSocket)"
+
+supervisor=supervise-daemon
+command="/usr/bin/python3"
+# 端口在 start_pre 里从配置解析后写进 command_args (OpenRC 变量在 exec 时展开)
+command_args="-u /usr/local/bin/panel.py ${PANEL_PORT} ${SSH_PORT}"
+
+respawn_delay=3
+respawn_max=0
+respawn_period=10
+
+output_log="/var/log/panel.log"
+error_log="/var/log/panel.log"
+
+depend() {
+    need net-container
+}
+
+start_pre() {
+    # 从 acc.conf 读端口, 保证与 rpxy 转发目标一致
+    local acc_conf="${FILE_PATH:-/data}/etc/acc.conf" v
+    [ -r "$acc_conf" ] || acc_conf=/var/lib/alpine-orkestr/etc/acc.conf
+
+    PANEL_PORT=$(grep -E '^PANEL_PORT=' "$acc_conf" 2>/dev/null | tail -1 | cut -d= -f2-)
+    SSH_PORT=$(grep -E '^SSH_PORT=' "$acc_conf" 2>/dev/null | tail -1 | cut -d= -f2-)
+    # sshd_config 的 Port 优先 (用户可能用 sshx 改过)
+    v=$(sed -n 's/^[[:space:]]*Port[[:space:]]\+\([0-9]\{1,5\}\).*/\1/p' /etc/ssh/sshd_config 2>/dev/null | head -1)
+    [ -n "$v" ] && SSH_PORT="$v"
+
+    case "$PANEL_PORT" in ''|*[!0-9]*) PANEL_PORT=3001 ;; esac
+    case "$SSH_PORT"   in ''|*[!0-9]*) SSH_PORT=2222 ;; esac
+
+    [ -r /usr/local/bin/panel.py ] || { eerror "panel.py 缺失"; return 1; }
+}
