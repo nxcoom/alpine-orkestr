@@ -97,13 +97,22 @@ TUN_TOKEN="${TUNNEL_TOKEN:-${CF_TOKEN:-}}"
 case "$TUN_TOKEN" in
     *eyJ*) TUN_TOKEN="${TUN_TOKEN##* }" ;;
 esac
-if changed TUNNEL_TOKEN "$TUN_TOKEN"; then
+# /etc/tunc/token 在容器临时文件系统里, 每次开机都得重写 (不能只看 env-seed 记录)。
+# 用户在容器里用 acc token 改过的话, /data/etc/tunnel-token 是权威来源。
+if [ -n "$TUN_TOKEN" ]; then
     mkdir -p /etc/tunc
     printf '%s' "$TUN_TOKEN" > /etc/tunc/token
     chmod 600 /etc/tunc/token
-    [ -n "$DATA_DIR" ] && { printf '%s' "$TUN_TOKEN" > "$DATA_DIR/etc/tunnel-token"; chmod 600 "$DATA_DIR/etc/tunnel-token"; }
+    printf '%s' "$TUN_TOKEN" > "$DATA_DIR/etc/tunnel-token"
+    chmod 600 "$DATA_DIR/etc/tunnel-token"
     seed_put TUNNEL_TOKEN "$TUN_TOKEN"
     log "隧道 Token 已播种"
+elif [ -s "$DATA_DIR/etc/tunnel-token" ]; then
+    # 平台没给 token, 但之前 acc token 存过 → 沿用
+    mkdir -p /etc/tunc
+    cp -f "$DATA_DIR/etc/tunnel-token" /etc/tunc/token
+    chmod 600 /etc/tunc/token
+    log "隧道 Token 沿用 /data 记录"
 fi
 
 # ---- 4. 面板管理员 ---------------------------------------------------------
