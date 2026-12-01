@@ -24,6 +24,14 @@ err()  { printf '%b[alpine-orkestr]%b %s\n' "$RED" "$NC" "$*"; }
 
 export FILE_PATH="$DATA_DIR"
 
+# 平台环境变量注入自检 (只打印变量名/是否设置, 不打印值)
+if [ "${SHOW_LOG:-true}" = "true" ]; then
+    log "env: $(env | sed 's/=.*//' | sort | tr '\n' ' ')"
+    _tok=no; [ -n "${CF_TOKEN:-}${TUNNEL_TOKEN:-}" ] && _tok=yes
+    _key=no; [ -n "${SSH_PUBLIC_KEY:-}" ] && _key=yes
+    log "secrets: token=$_tok pubkey=$_key"
+fi
+
 # ---------------------------------------------------------------- 1. 播种 --
 /usr/local/sbin/seed-env || warn "seed-env 失败 (继续用已有配置)"
 
