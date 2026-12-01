@@ -99,6 +99,18 @@ if [ -f /etc/alpine-orkestr/tunc.openrc ]; then
     sed -i 's/^\tneed net$/\tneed net-container/' /etc/init.d/tunc
     rc-update add tunc default >/dev/null 2>&1 || true
 fi
+# cloudflared 在 token 模式下仍会读 --config 指定的文件, 缺了就起不来
+mkdir -p /etc/tunc
+if [ ! -f /etc/tunc/config.yml ]; then
+    cat > /etc/tunc/config.yml <<'CFG'
+# tunc / cloudflared 配置 (由 alpine-orkestr entrypoint 生成)
+# token 模式下的 ingress 由 Cloudflare 面板下发, 这里的 ingress 不生效
+protocol: quic
+ha-connections: 4
+loglevel: info
+CFG
+    chmod 600 /etc/tunc/config.yml
+fi
 if [ -s /etc/tunc/token ]; then
     log "隧道 Token 已就绪 (tunc)"
 else

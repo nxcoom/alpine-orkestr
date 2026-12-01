@@ -127,6 +127,8 @@ RUN set -e; \
     [ -f /tmp/troot/usr/local/lib/tunc/VERSION ] && cp /tmp/troot/usr/local/lib/tunc/VERSION /usr/local/lib/tunc/VERSION; \
     cp /tmp/troot/usr/local/bin/tunc /usr/local/bin/tunc; \
     sed -e 's#/tmp/troot##g' /tmp/troot/etc/init.d/tunc > /etc/alpine-orkestr/tunc.openrc; \
+    # cloudflared 的 config.yml 必须一起进镜像 (token 模式下它仍会读这个文件) \
+    cp /tmp/troot/etc/tunc/config.yml /etc/tunc/config.yml 2>/dev/null || true; \
     rm -rf /tmp/troot; \
     chmod 755 /usr/local/lib/tunc/tunc /usr/local/bin/tunc /etc/alpine-orkestr/tunc.openrc; \
     /usr/local/lib/tunc/tunc --version | head -1
