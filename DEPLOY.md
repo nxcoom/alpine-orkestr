@@ -8,6 +8,7 @@
 | 平台 | orkestr.eu (Starter 免费版) |
 | 项目 | `alpine-orkestr` (`4bab53b6-99ef-4f16-92e1-de700ce9e54d`) |
 | 域名 | https://alpine-orkestr.orkestr.run |
+| 线上部署 | `20668cb0` (commit 含 token 修复) |
 | 容器端口 | 3000（平台唯一入口，rpxy-l4 监听） |
 
 ## 平台实测结论（决定架构的关键事实）
@@ -51,6 +52,8 @@ tunc (cloudflared) ──→ Cloudflare 边缘（4 条 QUIC 连接已注册）
 - [x] `sshx --port N` 改端口后 panel 自动同步到 rpxy
 - [x] tunc 隧道 4 条连接注册成功
 - [x] 平台部署 `live`，`https://alpine-orkestr.orkestr.run/` 返回 200
+- [x] `wss://alpine-orkestr.orkestr.run/ssh` 经平台 HTTPS 边缘返回 `SSH-2.0-OpenSSH_10.0`
+- [x] 线上 tunc 4 条隧道连接注册成功
 
 ## 环境变量（平台 Env Vars）
 
@@ -96,3 +99,31 @@ acc token <TOKEN>
 - rpxy-l4 的 HTTP 探测只认 HTTP/1.x 请求行；h2c prior-knowledge 不走 `[protocols.http]`
   （平台边缘到容器是 HTTP/1.1，不影响）
 - `supervisor` 已装但未启用（OpenRC 已可用，保留作退路）
+
+## 踩过的坑（平台侧）
+
+1. **项目级 `env_vars` 不注入容器** —— orkestr 的变量是**环境级**的。
+   必须 `PATCH /projects/{id}/environments/{env_id}` 设 `env_vars`，
+   只设项目级（`PATCH /projects/{id}`）容器里什么都收不到。
+   自检方法：entrypoint 打印 `env | sed 's/=.*//'`，日志里看变量名是否齐全。
+
+2. **`/etc/tunc/token` 是 tmpfs** —— 每次部署容器重建都会丢。
+   不能只靠 "环境变量变了才写" 的 diff 逻辑，必须每次开机重写。
+   同理 `/root/.ssh/authorized_keys` 也要每次从 `/data` 复制。
+
+3. **tunc 用 `TUNC_INSTALL_ROOT` 装到临时根时 `config.yml` 不随二进制走** ——
+   镜像里要显式把它复制进 `/etc/tunc/`，否则 cloudflared 报
+   `open /etc/tunc/config.yml: no such file`。
+
+4. **`net-container` 必须在 `COPY rootfs` 之后 `rc-update`** ——
+   服务文件在 rootfs 里，构建顺序错了就注册不上，所有 `need net-container` 的服务全起不来。
+
+5. **`--virtual .build-deps` 会把同一条 `apk add` 的所有包都收进虚拟包** ——
+   `apk del .build-deps` 会连 openssh/openrc/curl 一起删。编译依赖要单独一条装，
+   或用具体包名 `apk del gcc musl-dev`。
+
+6. **Alpine 的 `local a=$1 b=$a` 不生效** —— ash 的 `local` 一次求值，
+   同一行里引用前面的变量拿到的是空值。要拆成两行。
+
+7. **OpenRC 的 `/sys/fs/cgroup` 只读** —— `mkdir: can't create directory` 是无害噪音，
+   不影响服务启动（cgroup 由平台管）。
